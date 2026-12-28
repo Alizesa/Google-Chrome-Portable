@@ -1,14 +1,29 @@
+import hashlib
 import os
 import shutil
+import subprocess
 import xml.dom.minidom
 from datetime import datetime
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 
 # ============================================================
 # Step 0: 准备环境
 # ============================================================
 os.system("chmod +x ./7zzs")
+
+# 唯一的 POST 是只读的 Omaha 版本查询，可以安全重试。
+http = requests.Session()
+retries = Retry(
+    total=3,
+    backoff_factor=1,
+    allowed_methods={"GET", "POST"},
+    status_forcelist=(429, 500, 502, 503, 504),
+    raise_on_status=False,
+)
+http.mount("https://", HTTPAdapter(max_retries=retries))
 
 # ============================================================
 # Step 1: 自动拉取最新 chrome_plus (version.dll)
@@ -23,12 +38,14 @@ def get_latest_chrome_plus():
 
     # 1. 获取最新 release 信息
     print("[chrome_plus] 查询最新版本...")
-    resp = requests.get(
-        CHROME_PLUS_API,
-        timeout=30,
-        headers={"Accept": "application/vnd.github.v3+json"},
-    )
+    # 仅向 GitHub API 发送令牌，避免共享 runner 的匿名请求限额。
+    headers = {"Accept": "application/vnd.github+json"}
+    if token := os.getenv("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+    resp = http.get(CHROME_PLUS_API, timeout=30, headers=headers)
     print(f"[chrome_plus] API 状态: {resp.status_code}")
+    if resp.status_code in (403, 429) and resp.headers.get("X-RateLimit-Remaining") == "0":
+        raise RuntimeError(f"GitHub API 请求额度已用尽 (HTTP {resp.status_code})")
     resp.raise_for_status()
     release = resp.json()
     tag = release["tag_name"]
@@ -48,7 +65,7 @@ def get_latest_chrome_plus():
 
     # 3. 下载
     print(f"[chrome_plus] 下载中...")
-    resp = requests.get(asset_url, timeout=120)
+    resp = http.get(asset_url, timeout=120)
     resp.raise_for_status()
     with open("chrome_plus.7z", "wb") as f:
         f.write(resp.content)
@@ -99,7 +116,7 @@ print("[chrome_plus] 开始拉取最新 version.dll...")
 try:
     get_latest_chrome_plus()
 except Exception as e:
-    print(f"[chrome_plus] 致命错误: {e}")
+    print(f"::error title=chrome_plus::拉取 version.dll 失败: {e}")
     import traceback
     traceback.print_exc()
     exit(1)
@@ -119,24 +136,44 @@ data = """<?xml version="1.0" encoding="UTF-8"?>
 	</app>
 </request>"""
 
-response = requests.post(url, data=data)
+response = http.post(url, data=data, timeout=(10, 90))
+response.raise_for_status()
 
 dom = xml.dom.minidom.parseString(response.text)
 
 print(dom.toprettyxml(indent="  "))
 
-url = dom.getElementsByTagName("url")[0].getAttribute("codebase")
-name = dom.getElementsByTagName("action")[0].getAttribute("run")
+package = dom.getElementsByTagName("package")[0]
+name = package.getAttribute("name")
+expected_hash = package.getAttribute("hash_sha256")
 
-print(url, name)
+# Omaha 会返回多个镜像。只使用 HTTPS，下载失败或校验不符时换下一个。
+for node in dom.getElementsByTagName("url"):
+    base = node.getAttribute("codebase")
+    if not base.startswith("https://"):
+        continue
+    print(f"[Chrome] 下载: {base}{name}")
+    try:
+        with http.get(base + name, stream=True, timeout=(10, 120)) as resp:
+            resp.raise_for_status()
+            digest = hashlib.sha256()
+            with open("chrome.7z.exe", "wb") as file:
+                for chunk in resp.iter_content(1024 * 1024):
+                    digest.update(chunk)
+                    file.write(chunk)
+    except requests.RequestException as e:
+        print(f"[Chrome] 下载失败: {e}")
+        continue
+    if digest.hexdigest() == expected_hash:
+        break
+    print("[Chrome] 安装包 SHA-256 校验失败")
+else:
+    raise RuntimeError("未能从 Omaha 提供的 HTTPS 地址下载并校验 Chrome 安装包")
 
-response = requests.get(url + name)
-
-with open("chrome.7z.exe", "wb") as file:
-    file.write(response.content)
-
-os.system("./7zzs x chrome.7z.exe")
-os.system("./7zzs x chrome.7z")
+subprocess.run(["./7zzs", "x", "chrome.7z.exe"], check=True)
+# 部分安装包会直接解出 Chrome-bin，另一些会解出内层 chrome.7z。
+if os.path.isfile("chrome.7z"):
+    subprocess.run(["./7zzs", "x", "chrome.7z"], check=True)
 
 # ============================================================
 # Step 3: 组装 Chrome + chrome_plus -> 便携版
